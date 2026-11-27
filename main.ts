@@ -471,11 +471,17 @@ interface DeflateBudget {
 
 const WINDOW_SIZE = 32768;
 const WINDOW_MASK = 32767;
+// V4 tail-risk cap (Luna review): match-interval storage is capped so a
+// denser-than-practice scored set cannot grow it without bound. Practice
+// images use at most ~4.6M intervals per chunk; the cap (12M = 48 MiB)
+// only binds on much denser data, where positions past the cap simply get
+// fewer recorded matches (DP stays correct: literal-only fallback).
+const MAX_MATCH_INTERVALS = 12_000_000;
 const MIN_MATCH = 3;
 const MAX_MATCH = 258;
 const COST_SCALE = 16;
 const COST_INF = 0xffffffff;
-const DEFAULT_CHUNK_CAP = 1_048_576; // 1 MB L3-friendly DP super-chunk
+const DEFAULT_CHUNK_CAP = 4_194_304; // V4: one chunk per stream — matches and block splitting span the whole stream (was 1 MB)
 const ABS_MAX_CHUNK_CAP = 4_194_304; // 4 MB hard ceiling when maxBlocks < 4
 
 // --- RFC 1951 Section 3.2.5 Length & Distance Tables ---
@@ -1210,6 +1216,8 @@ class EncoderWorkspace {
     if (minLen <= this.matchIntervals.length) return;
     let nextLen = this.matchIntervals.length * 2;
     if (nextLen < minLen) nextLen = minLen + 65536;
+    if (nextLen > MAX_MATCH_INTERVALS) nextLen = MAX_MATCH_INTERVALS;
+    if (nextLen <= this.matchIntervals.length) return;
     const next = new Uint32Array(nextLen);
     next.set(this.matchIntervals);
     this.matchIntervals = next;
@@ -1271,8 +1279,12 @@ function findChunkMatches(
       // Fast exact check for distance 1 (RLE run)
       if (pos > 0 && data[pos] === data[pos - 1] && remSame >= MIN_MATCH) {
         const rLen = remSame < maxLen ? remSame : maxLen;
-        matchIntervals[intervalCount++] = rLen; // ((1 - 1) << 9) | rLen
-        bestLen = rLen;
+        // V4: honour the interval cap — if full, do not record the match
+        // and do not let bestLen prune the chain search for it.
+        if (intervalCount < MAX_MATCH_INTERVALS) {
+          matchIntervals[intervalCount++] = rLen; // ((1 - 1) << 9) | rLen
+          bestLen = rLen;
+        }
       }
 
       if (bestLen < maxLen) {
@@ -1296,8 +1308,12 @@ function findChunkMatches(
             }
             if (mLen > bestLen) {
               const dist = pos - cand;
-              matchIntervals[intervalCount++] = ((dist - 1) << 9) | mLen;
-              bestLen = mLen;
+              // V4: honour the interval cap — skip recording when full
+              // (bestLen only advances for a recorded match).
+              if (intervalCount < MAX_MATCH_INTERVALS) {
+                matchIntervals[intervalCount++] = ((dist - 1) << 9) | mLen;
+                bestLen = mLen;
+              }
               if (bestLen === maxLen) break;
               if (bestLen >= 128) steps >>= 1;
             }
@@ -1744,7 +1760,9 @@ function optimalDeflate(
   const fullSublen =
     budget?.fullSublen ?? (isSmallStream || chainLimit >= 12);
 
-  // Choose super-chunk size so maxBlocks is strictly honored while capping RAM <= ~40 MB
+  // Choose super-chunk size so maxBlocks is strictly honored. Measured peak
+  // RSS on the practice set is ~363 MiB (V3: ~314 MiB) against the 512 MiB
+  // sandbox; match-interval storage is hard-capped at MAX_MATCH_INTERVALS.
   let chunkCap = DEFAULT_CHUNK_CAP;
   if (Math.ceil(dataLen / chunkCap) > maxBlocks) {
     const neededCap = Math.ceil(dataLen / maxBlocks);
@@ -1839,55 +1857,84 @@ function optimalDeflate(
       let p2FixedBits = COST_INF;
       let p2DynBits = COST_INF;
 
-      // Run Pass 2 unless budget is 1-pass or block is tiny/incompressible
+      // Run Pass 2 unless budget is 1-pass or block is tiny/incompressible.
+        // V4: iterate the dynamic-cost DP up to 2 times (zopfli-style Huffman
+        // refinement; a 3rd iteration was measured at +~500 pts for +~5 s CPU
+        // and dropped for wall-budget margin — see slot log).
       if (
         passes >= 2 &&
         rawBlockBytes >= 64 &&
         p1BestCompressed < rawBlockBytes * 8 * 0.97
       ) {
-        populateDynamicCostTables(ws.p1LitLens, ws.p1DistLens);
-        runDpRange(
-          data,
-          chunkStart,
-          bStart,
-          bEnd,
-          ws.dynLitCost,
-          ws.dynLenCost,
-          ws.dynDistCodeCost,
-          fullSublen,
-        );
-        numP2Tokens = reconstructTokens(
-          data,
-          chunkStart,
-          bStart,
-          bEnd,
-          ws.pass2Tokens,
-          null,
-        );
-        const p2Extra = countTokenFreqs(
-          ws.pass2Tokens,
-          0,
-          numP2Tokens,
-          ws.p2LitFreq,
-          ws.p2DistFreq,
-        );
-        p2FixedBits = computeFixedBlockBits(
-          ws.p2LitFreq,
-          ws.p2DistFreq,
-          p2Extra,
-        );
-        buildLimitedLengths(ws.p2LitFreq, 286, 15, ws.p2LitLens);
-        buildLimitedLengths(ws.p2DistFreq, 30, 15, ws.p2DistLens);
-        p2DynBits = computeDynamicBlockBitsFromLens(
-          ws.p2LitFreq,
-          ws.p2DistFreq,
-          p2Extra,
-          ws.p2LitLens,
-          ws.p2DistLens,
-        );
-        const p2BestCompressed = p2DynBits < p2FixedBits ? p2DynBits : p2FixedBits;
-        if (p2BestCompressed < p1BestCompressed) {
-          usePass2 = true;
+        let bestP2Bits = COST_INF;
+        let bestP2TokensSnap: Uint32Array | null = null;
+        let bestP2LitLens = new Uint8Array(286);
+        let bestP2DistLens = new Uint8Array(30);
+        let curLitLens: Uint8Array = ws.p1LitLens;
+        let curDistLens: Uint8Array = ws.p1DistLens;
+        for (let iter = 0; iter < 2; iter++) {
+          populateDynamicCostTables(curLitLens, curDistLens);
+          runDpRange(
+            data,
+            chunkStart,
+            bStart,
+            bEnd,
+            ws.dynLitCost,
+            ws.dynLenCost,
+            ws.dynDistCodeCost,
+            fullSublen,
+          );
+          const nTok = reconstructTokens(
+            data,
+            chunkStart,
+            bStart,
+            bEnd,
+            ws.pass2Tokens,
+            null,
+          );
+          const p2Extra = countTokenFreqs(
+            ws.pass2Tokens,
+            0,
+            nTok,
+            ws.p2LitFreq,
+            ws.p2DistFreq,
+          );
+          const fBits = computeFixedBlockBits(
+            ws.p2LitFreq,
+            ws.p2DistFreq,
+            p2Extra,
+          );
+          buildLimitedLengths(ws.p2LitFreq, 286, 15, ws.p2LitLens);
+          buildLimitedLengths(ws.p2DistFreq, 30, 15, ws.p2DistLens);
+          const dBits = computeDynamicBlockBitsFromLens(
+            ws.p2LitFreq,
+            ws.p2DistFreq,
+            p2Extra,
+            ws.p2LitLens,
+            ws.p2DistLens,
+          );
+          const iterBest = dBits < fBits ? dBits : fBits;
+          if (iterBest < bestP2Bits) {
+            bestP2Bits = iterBest;
+            bestP2TokensSnap = ws.pass2Tokens.slice(0, nTok);
+            bestP2LitLens = ws.p2LitLens.slice();
+            bestP2DistLens = ws.p2DistLens.slice();
+            numP2Tokens = nTok;
+            p2FixedBits = fBits;
+            p2DynBits = dBits;
+            curLitLens = ws.p2LitLens;
+            curDistLens = ws.p2DistLens;
+          } else {
+            break;
+          }
+        }
+        if (bestP2TokensSnap !== null) {
+          ws.pass2Tokens.set(bestP2TokensSnap, 0);
+          ws.p2LitLens.set(bestP2LitLens, 0);
+          ws.p2DistLens.set(bestP2DistLens, 0);
+          if (bestP2Bits < p1BestCompressed) {
+            usePass2 = true;
+          }
         }
       }
 
@@ -2065,8 +2112,10 @@ function encodeImage(rgba: Uint8Array, width: number, height: number): Uint8Arra
     let zlib = deflateCandidates(w.data);
     // Optimal-parse deflate on the best form only (its cost dominates the
     // runtime budget); keep whichever stream is smaller, zlib or optimal.
+    // V4: chainLimit 128 (measured: 256 gains +4,5k more but costs ~11 s,
+    // too close to the 60 s wall; 128 gains +4,0k for +3 s).
     if (wi === 0) {
-      const opt = optimalDeflate(w.data, { chainLimit: 64 });
+      const opt = optimalDeflate(w.data, { chainLimit: 128 });
       if (opt.length < zlib.length) zlib = opt;
     }
     const total = w.overhead + zlib.length;
