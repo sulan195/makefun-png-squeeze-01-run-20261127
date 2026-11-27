@@ -35,13 +35,16 @@ exactly — including the colour of fully transparent pixels.
    7 of 8 practice streams; it loses only on i005 flat, where `zlib` still
    wins and is kept. It runs only on the best-screened form, and the
    smallest of the `zlib` candidates and the optimal-parse stream wins.
-   V4 (28 Nov 2026): the dynamic-cost DP pass now iterates up to 2 times
-   (zopfli-style Huffman refinement, keeping the best token set by estimated
-   bits), the super-chunk cap is 4 MB so matches and block splitting span
-   the whole stream, and chainLimit is 128. A spatial palette ordering and
-   a 3rd DP iteration were measured (+80 and +~500 points) and dropped:
-   their cost in CPU time was not worth the points against the 60-second
-   wall budget — the final V4 uses ~45 s of CPU per run, ~25% margin.
+   V5 (28 Nov 2026): the dynamic-cost DP pass runs ONCE (a 2nd iteration was
+   measured at +~2,200 pts for +~5 s CPU and dropped), the super-chunk cap
+   is back to 1 MB, chainLimit is 128, and the level-9 candidate list is
+   trimmed to the two options that ever win on the practice set (12 calls:
+   {memLevel 7, Z_FILTERED} wins 1, {memLevel 6} wins 11). V4 (iter 2x,
+   chunk 4 MB) scored 735,925 locally but TIMED OUT on the server's
+   grader — the server's CPU is slower than this VM's (V3's 35 s passed,
+   V4's 45 s failed) — so V5 trades ~4,100 points for CPU margin: ~32 s
+   of CPU per run, peak RSS ~308 MiB, both comfortably inside the
+   60 s / 512 MiB sandbox.
    Filter strategies are screened with `zlib` level 6 (level 1 was measured
    to mis-rank rich-colour images); the level-9 candidates run only on each
    form's winning filter and the best two forms. All budgets are work
@@ -59,16 +62,16 @@ exactly — including the colour of fully transparent pixels.
 MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
 
-One run answers the whole set (8 instances) in roughly 45 seconds of CPU
-locally (about 53 s of wall on a shared VM), inside the 60-second wall
-budget. Output: `/output/<id>/image.png` per instance.
+One run answers the whole set (8 instances) in roughly 32 seconds of CPU
+locally, inside the 60-second wall budget. Output: `/output/<id>/image.png`
+per instance.
 
 ## Practice-set score
 
-**735,925** (was 727,815) — measured locally with the kit's own scorer on
-the published practice set. Per-instance points (×1000): i001 739.5,
-i002 738.4, i003 731.3, i004 744.4, i005 745.7, i006 725.9,
-i007 729.8, i008 732.5. 8/8 passed, deterministic byte-identical output,
+**731,783** (was 727,815) — measured locally with the kit's own scorer on
+the published practice set. Per-instance points (×1000): i001 735.1,
+i002 734.8, i003 725.4, i004 740.3, i005 745.5, i006 722.0,
+i007 720.8, i008 730.5. 8/8 passed, deterministic byte-identical output,
 verified with the kit's `grade-local` runner (two executions reproduced byte
 for byte; flag `wall_budget_over_half` — each run uses over half the
 60-second wall budget).

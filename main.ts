@@ -481,7 +481,7 @@ const MIN_MATCH = 3;
 const MAX_MATCH = 258;
 const COST_SCALE = 16;
 const COST_INF = 0xffffffff;
-const DEFAULT_CHUNK_CAP = 4_194_304; // V4: one chunk per stream — matches and block splitting span the whole stream (was 1 MB)
+const DEFAULT_CHUNK_CAP = 1_048_576; // V5: back to 1 MB — the 4 MB cap (V4) cost +~1.6 s CPU and +~50 MiB RSS for +1,280 pts; server CPU is slower than this VM's, so margin wins (see slot log)
 const ABS_MAX_CHUNK_CAP = 4_194_304; // 4 MB hard ceiling when maxBlocks < 4
 
 // --- RFC 1951 Section 3.2.5 Length & Distance Tables ---
@@ -1761,8 +1761,9 @@ function optimalDeflate(
     budget?.fullSublen ?? (isSmallStream || chainLimit >= 12);
 
   // Choose super-chunk size so maxBlocks is strictly honored. Measured peak
-  // RSS on the practice set is ~363 MiB (V3: ~314 MiB) against the 512 MiB
-  // sandbox; match-interval storage is hard-capped at MAX_MATCH_INTERVALS.
+  // RSS on the practice set is ~363 MiB for V4 (V3: ~314 MiB) against the
+  // 512 MiB sandbox; match-interval storage is hard-capped at
+  // MAX_MATCH_INTERVALS. V5 restores the 1 MB cap to cut both CPU and RSS.
   let chunkCap = DEFAULT_CHUNK_CAP;
   if (Math.ceil(dataLen / chunkCap) > maxBlocks) {
     const neededCap = Math.ceil(dataLen / maxBlocks);
@@ -1858,9 +1859,10 @@ function optimalDeflate(
       let p2DynBits = COST_INF;
 
       // Run Pass 2 unless budget is 1-pass or block is tiny/incompressible.
-        // V4: iterate the dynamic-cost DP up to 2 times (zopfli-style Huffman
-        // refinement; a 3rd iteration was measured at +~500 pts for +~5 s CPU
-        // and dropped for wall-budget margin — see slot log).
+        // V5: a single dynamic-cost DP pass. A 2nd iteration was measured at
+        // +~2,200 pts for +~5 s CPU and dropped: the server grades on a
+        // slower CPU than this VM (V4's 45 s timed out server-side while
+        // V3's 35 s passed), so CPU margin is the binding constraint.
       if (
         passes >= 2 &&
         rawBlockBytes >= 64 &&
@@ -1872,7 +1874,7 @@ function optimalDeflate(
         let bestP2DistLens = new Uint8Array(30);
         let curLitLens: Uint8Array = ws.p1LitLens;
         let curDistLens: Uint8Array = ws.p1DistLens;
-        for (let iter = 0; iter < 2; iter++) {
+        for (let iter = 0; iter < 1; iter++) {
           populateDynamicCostTables(curLitLens, curDistLens);
           runDpRange(
             data,
@@ -2010,15 +2012,12 @@ function optimalDeflate(
 }
 
 // ---------- Deflate candidates (zlib level 9; measured winners on practice) ----------
-// memLevel 7 (default strategy) beat memLevel 8/9 by ~1% on most streams;
-// Z_FILTERED at memLevel 8 won big on rich RGB (i006 pairs: 178,549 vs 183,151).
-// Z_RLE and Z_HUFFMAN_ONLY measured far worse and are excluded.
+// V5: only the two options that ever win on the practice set (12 calls:
+// {memLevel 7, Z_FILTERED} wins 1, {memLevel 6} wins 11 — the other four
+// options never win, so dropping them costs 0 bytes here and saves ~6 s
+// CPU). The full 6-option list was kept through V4; see slot log.
 function deflateCandidates(data: Uint8Array): Uint8Array {
   const opts = [
-    { level: 9, memLevel: 7 },
-    { level: 9, memLevel: 8, strategy: zlibConstants.Z_FILTERED },
-    { level: 9, memLevel: 9 },
-    { level: 9, memLevel: 9, strategy: zlibConstants.Z_FILTERED },
     { level: 9, memLevel: 7, strategy: zlibConstants.Z_FILTERED },
     { level: 9, memLevel: 6 },
   ];
