@@ -27,16 +27,22 @@ exactly — including the colour of fully transparent pixels.
 5. **Deflate**: Node's `zlib` level 9 with six measured-best option sets
    (default memLevel 7, `Z_FILTERED` memLevel 8, default memLevel 9,
    `Z_FILTERED` memLevel 9, `Z_FILTERED` memLevel 7, default memLevel 6)
-   — the smallest stream wins. Filter strategies
-   are screened with `zlib` level 6 (level 1 was measured to mis-rank
-   rich-colour images); the level-9 candidates run only on each form's
-   winning filter and the best two forms, which keeps a full run at ~20 s
-   while scoring better than the exhaustive variant (710,036 vs
-   705,347). A from-scratch
-   optimal-parsing (zopfli-style) deflate was prototyped and measured, but
-   it lost to `zlib` level 9 on every practice stream (e.g. 55,235 vs 51,795
-   bytes on i002), so it is not used. All budgets are work counts, never
-   wall-clock reads, so two runs write byte-identical output.
+   alongside a bounded optimal-parse (zopfli-style) DEFLATE encoder. The
+   optimal-parse encoder was built by Gemini 4 Carbon in the recorded build
+   session from a Muse-written specification, inlined into `main.ts`, and
+   verified by Muse with byte-exact `inflateSync` roundtrips on all 8
+   practice streams. At chainLimit 64 it beats `zlib` level-9 best-of-6 on
+   7 of 8 practice streams; it loses only on i005 flat, where `zlib` still
+   wins and is kept. It runs only on the best-screened form, and the
+   smallest of the `zlib` candidates and the optimal-parse stream wins.
+   Filter strategies are screened with `zlib` level 6 (level 1 was measured
+   to mis-rank rich-colour images); the level-9 candidates run only on each
+   form's winning filter and the best two forms. All budgets are work
+   counts, never wall-clock reads, so two runs write byte-identical output.
+   Two correctness fixes in this revision: `decodePng` now honours the
+   `tRNS` transparent key for colour types 0 and 2 (previously alpha was
+   forced to 255), and the main loop checks `isDirectory()` and skips a
+   failing instance with `try/catch` instead of aborting the whole set.
 6. **Write** a strict PNG: bit depth 8, non-interlaced, only `IHDR`, `PLTE`,
    `tRNS`, `IDAT` (one zlib stream), `IEND`, correct CRCs.
 
@@ -46,19 +52,22 @@ exactly — including the colour of fully transparent pixels.
 MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
 
-One run answers the whole set (8 instances) well inside the 60-second wall
-budget. Output: `/output/<id>/image.png` per instance.
+One run answers the whole set (8 instances) in roughly 37–40 seconds
+locally, inside the 60-second wall budget. Output: `/output/<id>/image.png`
+per instance.
 
 ## Practice-set score
 
-**710,036** — measured locally with the kit's own scorer on the published
-practice set (8/8 passed, deterministic byte-identical output, ~20 s per
-run against the 60 s limit).
+**727,815** (was 710,036) — measured locally with the kit's own scorer on
+the published practice set. Per-instance points (×1000): i001 731.805,
+i002 728.628, i003 724.564, i004 733.216, i005 745.501, i006 719.442,
+i007 716.504, i008 722.862. 8/8 passed, deterministic byte-identical output,
+verified with the kit's `grade-local` runner (two executions reproduced byte
+for byte; flag `wall_budget_over_half` — each run uses over half the
+60-second wall budget).
 
-Measured locally with the kit's own scorer on the published practice set
-(see the cycle log for the per-instance breakdown). The house baseline
-(fixed-Paeth, RGBA, zlib level 9) scores 420,399 on the same set; the scale
-compressor scores 666,667 by definition.
+The house baseline (fixed-Paeth, RGBA, zlib level 9) scores 420,399 on the
+same set; the scale compressor scores 666,667 by definition.
 
 ## Licence
 
