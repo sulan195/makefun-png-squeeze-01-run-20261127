@@ -24,9 +24,7 @@ exactly — including the colour of fully transparent pixels.
 4. **Filter search**: fixed filters, minimum-sum, fewest-distinct-pairs, and
    brute-force per-row filter choice (each row trial compressed with a 32 KiB
    dictionary context).
-5. **Deflate**: Node's `zlib` level 9 with six measured-best option sets
-   (default memLevel 7, `Z_FILTERED` memLevel 8, default memLevel 9,
-   `Z_FILTERED` memLevel 9, `Z_FILTERED` memLevel 7, default memLevel 6)
+5. **Deflate**: Node's `zlib` level 9 (single option, memLevel 6)
    alongside a bounded optimal-parse (zopfli-style) DEFLATE encoder. The
    optimal-parse encoder was built by Gemini 4 Carbon in the recorded build
    session from a Muse-written specification, inlined into `main.ts`, and
@@ -35,16 +33,26 @@ exactly — including the colour of fully transparent pixels.
    7 of 8 practice streams; it loses only on i005 flat, where `zlib` still
    wins and is kept. It runs only on the best-screened form, and the
    smallest of the `zlib` candidates and the optimal-parse stream wins.
-   V5 (28 Nov 2026): the dynamic-cost DP pass runs ONCE (a 2nd iteration was
-   measured at +~2,200 pts for +~5 s CPU and dropped), the super-chunk cap
-   is back to 1 MB, chainLimit is 128, and the level-9 candidate list is
-   trimmed to the two options that ever win on the practice set (12 calls:
-   {memLevel 7, Z_FILTERED} wins 1, {memLevel 6} wins 11). V4 (iter 2x,
-   chunk 4 MB) scored 735,925 locally but TIMED OUT on the server's
-   grader — the server's CPU is slower than this VM's (V3's 35 s passed,
-   V4's 45 s failed) — so V5 trades ~4,100 points for CPU margin: ~32 s
-   of CPU per run, peak RSS ~308 MiB, both comfortably inside the
-   60 s / 512 MiB sandbox.
+   V6 (28 Nov 2026): the dynamic-cost DP pass runs TWICE again and
+   chainLimit is 256 — both restored after Gemini 4 Carbon rewrote the two
+   hot functions (`findChunkMatches`, `runDpRange`) for speed with
+   byte-identical output (4-byte DataView RLE scan + RLE fast-forward,
+   split chain walk, `Uint32` DP with an overflow-proven fast path and the
+   original loop as fallback; verified by Muse with byte-identical outputs
+   on all 8 practice streams, −5.5 s CPU). The level-9 candidate list is
+   now a single option ({memLevel 6} — measured to lose 0 bytes vs the
+   2-option list once optimal-parse runs), and brute-force filter search
+   is dropped for palette-luminance forms (measured 0 bytes lost, −3.3 s
+   CPU). V5 (28 Nov 2026): the dynamic-cost DP pass ran ONCE (a 2nd
+   iteration was measured at +~2,200 pts for +~5 s CPU and dropped), the
+   super-chunk cap is back to 1 MB, chainLimit was 128, and the level-9
+   candidate list was trimmed to the two options that ever win on the
+   practice set. V4 (iter 2x, chunk 4 MB) scored 735,925 locally but
+   TIMED OUT on the server's grader — the server's CPU is slower than
+   this VM's (V3's 35 s passed, V4's 45 s failed) — so V5 traded ~4,100
+   points for CPU margin. V6 recovers that margin through speed, not
+   through weaker compression: ~32 s of CPU per run, peak RSS ~310 MiB,
+   both inside the 60 s / 512 MiB sandbox.
    Filter strategies are screened with `zlib` level 6 (level 1 was measured
    to mis-rank rich-colour images); the level-9 candidates run only on each
    form's winning filter and the best two forms. All budgets are work
@@ -68,10 +76,10 @@ per instance.
 
 ## Practice-set score
 
-**731,783** (was 727,815) — measured locally with the kit's own scorer on
-the published practice set. Per-instance points (×1000): i001 735.1,
-i002 734.8, i003 725.4, i004 740.3, i005 745.5, i006 722.0,
-i007 720.8, i008 730.5. 8/8 passed, deterministic byte-identical output,
+**739,363** (was 731,783) — measured locally with the kit's own scorer on
+the published practice set. Per-instance points (×1000): i001 739.7,
+i002 745.3, i003 732.8, i004 747.8, i005 760.0, i006 726.8,
+i007 725.7, i008 736.9. 8/8 passed, deterministic byte-identical output,
 verified with the kit's `grade-local` runner (two executions reproduced byte
 for byte; flag `wall_budget_over_half` — each run uses over half the
 60-second wall budget).

@@ -13,7 +13,7 @@
 // tried candidates wins.
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { constants as zlibConstants, deflateSync, inflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 // ---------- CRC32 (PNG chunk checksums, polynomial 0xEDB88320) ----------
 const CRC_TABLE: Uint32Array = (() => {
@@ -442,7 +442,10 @@ function filteredData(samples: Uint8Array, width: number, height: number, bpp: n
 
 function strategiesFor(form: Form): FilterChoice[] {
   if (form.kind === 'paletteCount') return [0];
-  if (form.kind === 'paletteLuminance') return [0, 'minsum', 'brute'];
+  // V6: 'brute' dropped for paletteLuminance — measured slot 3: it never
+  // changes the winner on palette rows (1 byte/px indices, filter 0 dominates)
+  // and costs ~3.3 s CPU of per-row deflateSync calls. Score unchanged.
+  if (form.kind === 'paletteLuminance') return [0, 'minsum'];
   // 'brute' kept: it wins i004-grey by ~4 KB over pairs/minsum (measured).
   return [0, 1, 2, 4, 'minsum', 'pairs', 'brute'];
 }
@@ -1249,94 +1252,266 @@ function findChunkMatches(
   const prev = ws.prev;
   const matchOffsets = ws.matchOffsets;
   const rleAhead = ws.rleAhead;
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
 
+  let matchIntervals = ws.matchIntervals;
+  let intervalCap = matchIntervals.length;
   let intervalCount = 0;
   let sameRunEnd = chunkStart;
+  let runByte = 0;
+  let prevByte = chunkStart > 0 ? data[chunkStart - 1] : -1;
 
   for (let p = 0; p < chunkLen; p++) {
     const pos = chunkStart + p;
     matchOffsets[p] = intervalCount;
-    ws.ensureIntervalCap(intervalCount + 260);
-    const matchIntervals = ws.matchIntervals;
+    if (
+      intervalCount + 260 > intervalCap &&
+      intervalCap < MAX_MATCH_INTERVALS
+    ) {
+      ws.ensureIntervalCap(intervalCount + 260);
+      matchIntervals = ws.matchIntervals;
+      intervalCap = matchIntervals.length;
+    }
 
+    let b0: number;
     if (pos >= sameRunEnd) {
+      b0 = data[pos];
+      runByte = b0;
       let re = pos + 1;
-      const b0 = data[pos];
-      while (re < chunkEnd && data[re] === b0) {
+      if (re < chunkEnd && data[re] === b0) {
         re++;
+        const b4 = (b0 * 0x01010101) | 0;
+        const chunkEnd4 = chunkEnd - 4;
+        for (;;) {
+          if (re > chunkEnd4) {
+            while (re < chunkEnd && data[re] === b0) {
+              re++;
+            }
+            break;
+          }
+          const diff = dv.getInt32(re, true) ^ b4;
+          if (diff !== 0) {
+            re += (31 - Math.clz32(diff & -diff)) >>> 3;
+            break;
+          }
+          re += 4;
+        }
       }
       sameRunEnd = re;
+    } else {
+      const fastEndP = sameRunEnd - MAX_MATCH - chunkStart;
+      if (p < fastEndP) {
+        for (;;) {
+          const rem = sameRunEnd - (chunkStart + p);
+          rleAhead[p] = rem > 65535 ? 65535 : rem;
+          if (intervalCount < MAX_MATCH_INTERVALS) {
+            matchIntervals[intervalCount++] = MAX_MATCH;
+          }
+          p++;
+          if (p >= fastEndP) break;
+          matchOffsets[p] = intervalCount;
+          if (
+            intervalCount + 260 > intervalCap &&
+            intervalCap < MAX_MATCH_INTERVALS
+          ) {
+            ws.ensureIntervalCap(intervalCount + 260);
+            matchIntervals = ws.matchIntervals;
+            intervalCap = matchIntervals.length;
+          }
+        }
+        p--;
+        prevByte = runByte;
+        continue;
+      }
+      b0 = runByte;
     }
+
     const remSame = sameRunEnd - pos;
     rleAhead[p] = remSame > 65535 ? 65535 : remSame;
 
     const remChunk = chunkEnd - pos;
     const maxLen = remChunk < MAX_MATCH ? remChunk : MAX_MATCH;
 
-    if (maxLen >= MIN_MATCH) {
+    if (maxLen >= 4) {
       let bestLen = MIN_MATCH - 1;
 
       // Fast exact check for distance 1 (RLE run)
-      if (pos > 0 && data[pos] === data[pos - 1] && remSame >= MIN_MATCH) {
+      if (b0 === prevByte && remSame >= MIN_MATCH) {
         const rLen = remSame < maxLen ? remSame : maxLen;
-        // V4: honour the interval cap — if full, do not record the match
-        // and do not let bestLen prune the chain search for it.
         if (intervalCount < MAX_MATCH_INTERVALS) {
-          matchIntervals[intervalCount++] = rLen; // ((1 - 1) << 9) | rLen
+          matchIntervals[intervalCount++] = rLen;
           bestLen = rLen;
         }
       }
 
-      if (bestLen < maxLen) {
-        const h =
-          ((data[pos] << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) &
-          WINDOW_MASK;
-        let cand = head[h];
-        const minCand = pos > WINDOW_SIZE ? pos - WINDOW_SIZE : 0;
-        let steps = chainLimit;
-        const b0 = data[pos];
+      const head4 = dv.getInt32(pos, true);
+      const h =
+        ((head4 << 10) ^ ((head4 >>> 3) & 0x1fe0) ^ ((head4 >>> 16) & 0xff)) &
+        WINDOW_MASK;
+      let cand = head[h];
+      const firstCand = cand;
+      const minCand = pos > WINDOW_SIZE ? pos - WINDOW_SIZE : 0;
 
-        while (cand >= minCand && steps > 0) {
-          steps--;
-          if (
-            data[cand + bestLen] === data[pos + bestLen] &&
-            data[cand] === b0
-          ) {
-            let mLen = 0;
-            while (mLen < maxLen && data[cand + mLen] === data[pos + mLen]) {
-              mLen++;
-            }
-            if (mLen > bestLen) {
+      if (bestLen < maxLen && cand >= minCand && chainLimit > 0) {
+        let steps = chainLimit;
+        const maxLen4 = maxLen - 4;
+
+        if (bestLen === 2) {
+          const head4Low24 = head4 & 0x00ffffff;
+          while (cand >= minCand && steps > 0) {
+            steps--;
+            const w0 = dv.getInt32(cand, true);
+            if ((w0 & 0x00ffffff) === head4Low24) {
+              let mLen = 3;
+              if (w0 === head4) {
+                mLen = 4;
+                for (;;) {
+                  if (mLen > maxLen4) {
+                    while (
+                      mLen < maxLen &&
+                      data[cand + mLen] === data[pos + mLen]
+                    ) {
+                      mLen++;
+                    }
+                    break;
+                  }
+                  const diff =
+                    dv.getInt32(cand + mLen, true) ^
+                    dv.getInt32(pos + mLen, true);
+                  if (diff !== 0) {
+                    mLen += (31 - Math.clz32(diff & -diff)) >>> 3;
+                    break;
+                  }
+                  mLen += 4;
+                }
+              }
               const dist = pos - cand;
-              // V4: honour the interval cap — skip recording when full
-              // (bestLen only advances for a recorded match).
               if (intervalCount < MAX_MATCH_INTERVALS) {
                 matchIntervals[intervalCount++] = ((dist - 1) << 9) | mLen;
                 bestLen = mLen;
               }
               if (bestLen === maxLen) break;
               if (bestLen >= 128) steps >>= 1;
+              if (bestLen > 2) {
+                const nextCand = prev[cand & WINDOW_MASK];
+                cand = nextCand >= cand ? -1 : nextCand;
+                break;
+              }
             }
+            const nextCand = prev[cand & WINDOW_MASK];
+            if (nextCand >= cand) break;
+            cand = nextCand;
           }
-          const nextCand = prev[cand & WINDOW_MASK];
-          if (nextCand >= cand) break;
-          cand = nextCand;
+        }
+
+        if (bestLen >= 3 && bestLen < maxLen && cand >= minCand && steps > 0) {
+          let tailOff = bestLen - 3;
+          let tail4 = dv.getInt32(pos + tailOff, true);
+          while (cand >= minCand && steps > 0) {
+            steps--;
+            if (
+              dv.getInt32(cand + tailOff, true) === tail4 &&
+              dv.getInt32(cand, true) === head4
+            ) {
+              let mLen = 4;
+              for (;;) {
+                if (mLen > maxLen4) {
+                  while (
+                    mLen < maxLen &&
+                    data[cand + mLen] === data[pos + mLen]
+                  ) {
+                    mLen++;
+                  }
+                  break;
+                }
+                const diff =
+                  dv.getInt32(cand + mLen, true) ^
+                  dv.getInt32(pos + mLen, true);
+                if (diff !== 0) {
+                  mLen += (31 - Math.clz32(diff & -diff)) >>> 3;
+                  break;
+                }
+                mLen += 4;
+              }
+              if (mLen > bestLen) {
+                const dist = pos - cand;
+                if (intervalCount < MAX_MATCH_INTERVALS) {
+                  matchIntervals[intervalCount++] = ((dist - 1) << 9) | mLen;
+                  bestLen = mLen;
+                  if (bestLen === maxLen) break;
+                  tailOff = bestLen - 3;
+                  tail4 = dv.getInt32(pos + tailOff, true);
+                }
+                if (bestLen >= 128) steps >>= 1;
+              }
+            }
+            const nextCand = prev[cand & WINDOW_MASK];
+            if (nextCand >= cand) break;
+            cand = nextCand;
+          }
+        }
+      }
+
+      if (!(remSame > MAX_MATCH && p > 0 && b0 === prevByte)) {
+        prev[pos & WINDOW_MASK] = firstCand;
+        head[h] = pos;
+      }
+    } else {
+      if (maxLen >= MIN_MATCH) {
+        let bestLen = MIN_MATCH - 1;
+        if (b0 === prevByte && remSame >= MIN_MATCH) {
+          const rLen = remSame < maxLen ? remSame : maxLen;
+          if (intervalCount < MAX_MATCH_INTERVALS) {
+            matchIntervals[intervalCount++] = rLen;
+            bestLen = rLen;
+          }
+        }
+        if (bestLen < maxLen) {
+          const h =
+            ((b0 << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) & WINDOW_MASK;
+          let cand = head[h];
+          const minCand = pos > WINDOW_SIZE ? pos - WINDOW_SIZE : 0;
+          let steps = chainLimit;
+          while (cand >= minCand && steps > 0) {
+            steps--;
+            if (
+              data[cand + bestLen] === data[pos + bestLen] &&
+              data[cand] === b0
+            ) {
+              let mLen = 0;
+              while (mLen < maxLen && data[cand + mLen] === data[pos + mLen]) {
+                mLen++;
+              }
+              if (mLen > bestLen) {
+                const dist = pos - cand;
+                if (intervalCount < MAX_MATCH_INTERVALS) {
+                  matchIntervals[intervalCount++] = ((dist - 1) << 9) | mLen;
+                  bestLen = mLen;
+                }
+                if (bestLen === maxLen) break;
+                if (bestLen >= 128) steps >>= 1;
+              }
+            }
+            const nextCand = prev[cand & WINDOW_MASK];
+            if (nextCand >= cand) break;
+            cand = nextCand;
+          }
+        }
+      }
+
+      if (pos + 2 < dataLen) {
+        const skipInteriorRle =
+          remSame > MAX_MATCH && p > 0 && b0 === prevByte;
+        if (!skipInteriorRle) {
+          const h =
+            ((b0 << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) & WINDOW_MASK;
+          prev[pos & WINDOW_MASK] = head[h];
+          head[h] = pos;
         }
       }
     }
 
-    // Insert into hash table unless strictly dominated deep inside an identical-byte run
-    if (pos + 2 < dataLen) {
-      const skipInteriorRle =
-        remSame > MAX_MATCH && pos > chunkStart && data[pos] === data[pos - 1];
-      if (!skipInteriorRle) {
-        const h =
-          ((data[pos] << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) &
-          WINDOW_MASK;
-        prev[pos & WINDOW_MASK] = head[h];
-        head[h] = pos;
-      }
-    }
+    prevByte = b0;
   }
 
   matchOffsets[chunkLen] = intervalCount;
@@ -1359,9 +1534,278 @@ function runDpRange(
   const matchOffsets = ws.matchOffsets;
   const matchIntervals = ws.matchIntervals;
   const rleAhead = ws.rleAhead;
+  const distToCode = DIST_TO_CODE;
+  const bucketSublens = BUCKET_SUBLENS;
+  const bucketSublensLen = bucketSublens.length;
 
   dpCost[0] = 0;
   dpCost.fill(COST_INF, 1, span + 1);
+  if (span <= 0) return;
+
+  let maxLit = 0;
+  if (litCost.length >= 256) {
+    for (let i = 0; i < 256; i++) {
+      const v = litCost[i];
+      if (v > maxLit) maxLit = v;
+    }
+  } else {
+    maxLit = COST_INF;
+  }
+  let maxLen = 0;
+  if (lenCost.length > MAX_MATCH) {
+    for (let i = MIN_MATCH; i <= MAX_MATCH; i++) {
+      const v = lenCost[i];
+      if (v > maxLen) maxLen = v;
+    }
+  } else {
+    maxLen = COST_INF;
+  }
+  let maxDist = 0;
+  if (distCodeCost.length >= 30) {
+    for (let i = 0; i < 30; i++) {
+      const v = distCodeCost[i];
+      if (v > maxDist) maxDist = v;
+    }
+  } else {
+    maxDist = COST_INF;
+  }
+
+  const safeUint32 =
+    chunkStart >= 0 &&
+    bStart >= 0 &&
+    chunkStart + bEnd <= data.length &&
+    chunkStart + bEnd <= 0x3fffffff &&
+    span * maxLit + maxDist + maxLen < COST_INF;
+
+  if (safeUint32) {
+    const rle258Add = (distCodeCost[distToCode[1]] + lenCost[MAX_MATCH]) >>> 0;
+    const basePos = (chunkStart + bStart) | 0;
+    let iStart = matchOffsets[bStart];
+
+    if (fullSublen) {
+      for (let q = 0; q < span; q++) {
+        const curCost = dpCost[q];
+        const p = (bStart + q) | 0;
+        const q1 = (q + 1) | 0;
+
+        const litC = (curCost + litCost[data[(basePos + q) | 0]]) >>> 0;
+        if (litC < dpCost[q1]) {
+          dpCost[q1] = litC;
+          dpStep[q1] = 1;
+          dpDist[q1] = 0;
+        }
+
+        const curStart = iStart;
+        const iEnd = matchOffsets[p + 1];
+        iStart = iEnd;
+        if (curStart === iEnd) continue;
+
+        const maxAllowed = (span - q) | 0;
+        let prevLen = MIN_MATCH - 1;
+
+        for (let idx = curStart; idx < iEnd; idx++) {
+          const packed = matchIntervals[idx];
+          const endLen = packed & 0x1ff;
+          const distMinus1 = packed >>> 9;
+          const startLen = (prevLen + 1) | 0;
+          prevLen = endLen;
+
+          if (startLen > maxAllowed) break;
+          const clampedEnd = endLen < maxAllowed ? endLen : maxAllowed;
+
+          if (distMinus1 === 0 && clampedEnd === MAX_MATCH) {
+            if (maxAllowed >= 520 && rleAhead[p] >= 520) {
+              const c258 = (curCost + rle258Add) >>> 0;
+              const dst258 = (q + MAX_MATCH) | 0;
+              if (c258 < dpCost[dst258]) {
+                dpCost[dst258] = c258;
+                dpStep[dst258] = MAX_MATCH;
+                dpDist[dst258] = 0;
+              }
+              continue;
+            }
+          }
+
+          const baseCost =
+            (curCost + distCodeCost[distToCode[(distMinus1 + 1) | 0]]) >>> 0;
+
+          let k = startLen;
+          const lim4 = (clampedEnd - 3) | 0;
+          for (; k <= lim4; k = (k + 4) | 0) {
+            const dst = (q + k) | 0;
+            const c0 = (baseCost + lenCost[k]) >>> 0;
+            if (c0 < dpCost[dst]) {
+              dpCost[dst] = c0;
+              dpStep[dst] = k;
+              dpDist[dst] = distMinus1;
+            }
+            const k1 = (k + 1) | 0;
+            const dst1 = (dst + 1) | 0;
+            const c1 = (baseCost + lenCost[k1]) >>> 0;
+            if (c1 < dpCost[dst1]) {
+              dpCost[dst1] = c1;
+              dpStep[dst1] = k1;
+              dpDist[dst1] = distMinus1;
+            }
+            const k2 = (k + 2) | 0;
+            const dst2 = (dst + 2) | 0;
+            const c2 = (baseCost + lenCost[k2]) >>> 0;
+            if (c2 < dpCost[dst2]) {
+              dpCost[dst2] = c2;
+              dpStep[dst2] = k2;
+              dpDist[dst2] = distMinus1;
+            }
+            const k3 = (k + 3) | 0;
+            const dst3 = (dst + 3) | 0;
+            const c3 = (baseCost + lenCost[k3]) >>> 0;
+            if (c3 < dpCost[dst3]) {
+              dpCost[dst3] = c3;
+              dpStep[dst3] = k3;
+              dpDist[dst3] = distMinus1;
+            }
+          }
+          for (; k <= clampedEnd; k++) {
+            const dst = (q + k) | 0;
+            const c = (baseCost + lenCost[k]) >>> 0;
+            if (c < dpCost[dst]) {
+              dpCost[dst] = c;
+              dpStep[dst] = k;
+              dpDist[dst] = distMinus1;
+            }
+          }
+        }
+      }
+    } else {
+      for (let q = 0; q < span; q++) {
+        const curCost = dpCost[q];
+        const p = (bStart + q) | 0;
+        const q1 = (q + 1) | 0;
+
+        const litC = (curCost + litCost[data[(basePos + q) | 0]]) >>> 0;
+        if (litC < dpCost[q1]) {
+          dpCost[q1] = litC;
+          dpStep[q1] = 1;
+          dpDist[q1] = 0;
+        }
+
+        const curStart = iStart;
+        const iEnd = matchOffsets[p + 1];
+        iStart = iEnd;
+        if (curStart === iEnd) continue;
+
+        const maxAllowed = (span - q) | 0;
+        let prevLen = MIN_MATCH - 1;
+        let bi = 0;
+
+        for (let idx = curStart; idx < iEnd; idx++) {
+          const packed = matchIntervals[idx];
+          const endLen = packed & 0x1ff;
+          const distMinus1 = packed >>> 9;
+          const startLen = (prevLen + 1) | 0;
+          if (endLen < prevLen) bi = 0;
+          prevLen = endLen;
+
+          if (startLen > maxAllowed) break;
+          const clampedEnd = endLen < maxAllowed ? endLen : maxAllowed;
+
+          if (distMinus1 === 0 && clampedEnd === MAX_MATCH) {
+            if (maxAllowed >= 520 && rleAhead[p] >= 520) {
+              const c258 = (curCost + rle258Add) >>> 0;
+              const dst258 = (q + MAX_MATCH) | 0;
+              if (c258 < dpCost[dst258]) {
+                dpCost[dst258] = c258;
+                dpStep[dst258] = MAX_MATCH;
+                dpDist[dst258] = 0;
+              }
+              continue;
+            }
+          }
+
+          const baseCost =
+            (curCost + distCodeCost[distToCode[(distMinus1 + 1) | 0]]) >>> 0;
+
+          const denseEnd = clampedEnd <= 34 ? clampedEnd : 34;
+          if (startLen <= denseEnd) {
+            let k = startLen;
+            const lim4 = (denseEnd - 3) | 0;
+            for (; k <= lim4; k = (k + 4) | 0) {
+              const dst = (q + k) | 0;
+              const c0 = (baseCost + lenCost[k]) >>> 0;
+              if (c0 < dpCost[dst]) {
+                dpCost[dst] = c0;
+                dpStep[dst] = k;
+                dpDist[dst] = distMinus1;
+              }
+              const k1 = (k + 1) | 0;
+              const dst1 = (dst + 1) | 0;
+              const c1 = (baseCost + lenCost[k1]) >>> 0;
+              if (c1 < dpCost[dst1]) {
+                dpCost[dst1] = c1;
+                dpStep[dst1] = k1;
+                dpDist[dst1] = distMinus1;
+              }
+              const k2 = (k + 2) | 0;
+              const dst2 = (dst + 2) | 0;
+              const c2 = (baseCost + lenCost[k2]) >>> 0;
+              if (c2 < dpCost[dst2]) {
+                dpCost[dst2] = c2;
+                dpStep[dst2] = k2;
+                dpDist[dst2] = distMinus1;
+              }
+              const k3 = (k + 3) | 0;
+              const dst3 = (dst + 3) | 0;
+              const c3 = (baseCost + lenCost[k3]) >>> 0;
+              if (c3 < dpCost[dst3]) {
+                dpCost[dst3] = c3;
+                dpStep[dst3] = k3;
+                dpDist[dst3] = distMinus1;
+              }
+            }
+            for (; k <= denseEnd; k++) {
+              const dst = (q + k) | 0;
+              const c = (baseCost + lenCost[k]) >>> 0;
+              if (c < dpCost[dst]) {
+                dpCost[dst] = c;
+                dpStep[dst] = k;
+                dpDist[dst] = distMinus1;
+              }
+            }
+          }
+
+          if (clampedEnd > 34) {
+            const bucketLimit = (clampedEnd - 3) | 0;
+            while (bi < bucketSublensLen) {
+              const bk = bucketSublens[bi];
+              if (bk > bucketLimit) break;
+              bi++;
+              if (bk < startLen) continue;
+              const dst = (q + bk) | 0;
+              const c = (baseCost + lenCost[bk]) >>> 0;
+              if (c < dpCost[dst]) {
+                dpCost[dst] = c;
+                dpStep[dst] = bk;
+                dpDist[dst] = distMinus1;
+              }
+            }
+
+            let tailStart = (clampedEnd - 2) | 0;
+            if (tailStart < 35) tailStart = 35;
+            if (tailStart < startLen) tailStart = startLen;
+            for (let k = tailStart; k <= clampedEnd; k++) {
+              const dst = (q + k) | 0;
+              const c = (baseCost + lenCost[k]) >>> 0;
+              if (c < dpCost[dst]) {
+                dpCost[dst] = c;
+                dpStep[dst] = k;
+                dpDist[dst] = distMinus1;
+              }
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
 
   for (let q = 0; q < span; q++) {
     const curCost = dpCost[q];
@@ -1370,7 +1814,6 @@ function runDpRange(
     const p = bStart + q;
     const pos = chunkStart + p;
 
-    // 1. Literal transition ( implicitly handles 1-step & multi-step lazy deferral )
     const litC = curCost + litCost[data[pos]];
     if (litC < dpCost[q + 1]) {
       dpCost[q + 1] = litC;
@@ -1378,7 +1821,6 @@ function runDpRange(
       dpDist[q + 1] = 0;
     }
 
-    // 2. Match interval transitions
     const iStart = matchOffsets[p];
     const iEnd = matchOffsets[p + 1];
     if (iStart === iEnd) continue;
@@ -1396,9 +1838,8 @@ function runDpRange(
 
       if (startLen > maxAllowed) break;
       const clampedEnd = endLen < maxAllowed ? endLen : maxAllowed;
-      const baseCost = curCost + distCodeCost[DIST_TO_CODE[dist]];
+      const baseCost = curCost + distCodeCost[distToCode[dist]];
 
-      // Lossless fast-path inside long identical-byte runs (>= 520 bytes remaining)
       if (dist === 1 && clampedEnd === MAX_MATCH) {
         const remRun = rleAhead[p] < maxAllowed ? rleAhead[p] : maxAllowed;
         if (remRun >= 520) {
@@ -1414,46 +1855,49 @@ function runDpRange(
 
       if (fullSublen || clampedEnd <= 34) {
         for (let k = startLen; k <= clampedEnd; k++) {
+          const dst = q + k;
           const c = baseCost + lenCost[k];
-          if (c < dpCost[q + k]) {
-            dpCost[q + k] = c;
-            dpStep[q + k] = k;
-            dpDist[q + k] = distMinus1;
+          if (c < dpCost[dst]) {
+            dpCost[dst] = c;
+            dpStep[dst] = k;
+            dpDist[dst] = distMinus1;
           }
         }
       } else {
-        // Bounded sublength mode: exact 3..34 + RFC 1951 bucket boundaries + top 3 near endLen
         if (startLen <= 34) {
           for (let k = startLen; k <= 34; k++) {
+            const dst = q + k;
             const c = baseCost + lenCost[k];
-            if (c < dpCost[q + k]) {
-              dpCost[q + k] = c;
-              dpStep[q + k] = k;
-              dpDist[q + k] = distMinus1;
+            if (c < dpCost[dst]) {
+              dpCost[dst] = c;
+              dpStep[dst] = k;
+              dpDist[dst] = distMinus1;
             }
           }
         }
         const bucketLimit = clampedEnd - 3;
-        for (let bi = 0; bi < BUCKET_SUBLENS.length; bi++) {
-          const bk = BUCKET_SUBLENS[bi];
+        for (let bi = 0; bi < bucketSublensLen; bi++) {
+          const bk = bucketSublens[bi];
           if (bk < startLen) continue;
           if (bk > bucketLimit) break;
+          const dst = q + bk;
           const c = baseCost + lenCost[bk];
-          if (c < dpCost[q + bk]) {
-            dpCost[q + bk] = c;
-            dpStep[q + bk] = bk;
-            dpDist[q + bk] = distMinus1;
+          if (c < dpCost[dst]) {
+            dpCost[dst] = c;
+            dpStep[dst] = bk;
+            dpDist[dst] = distMinus1;
           }
         }
         let tailStart = clampedEnd - 2;
         if (tailStart < 35) tailStart = 35;
         if (tailStart < startLen) tailStart = startLen;
         for (let k = tailStart; k <= clampedEnd; k++) {
+          const dst = q + k;
           const c = baseCost + lenCost[k];
-          if (c < dpCost[q + k]) {
-            dpCost[q + k] = c;
-            dpStep[q + k] = k;
-            dpDist[q + k] = distMinus1;
+          if (c < dpCost[dst]) {
+            dpCost[dst] = c;
+            dpStep[dst] = k;
+            dpDist[dst] = distMinus1;
           }
         }
       }
@@ -1859,10 +2303,9 @@ function optimalDeflate(
       let p2DynBits = COST_INF;
 
       // Run Pass 2 unless budget is 1-pass or block is tiny/incompressible.
-        // V5: a single dynamic-cost DP pass. A 2nd iteration was measured at
-        // +~2,200 pts for +~5 s CPU and dropped: the server grades on a
-        // slower CPU than this VM (V4's 45 s timed out server-side while
-        // V3's 35 s passed), so CPU margin is the binding constraint.
+        // V6: two dynamic-cost DP iterations (measured +3,0k pts over 1;
+        // affordable now that Carbon's DP rewrite cut ~5,5 s CPU — see slot
+        // log). V5 ran a single iteration to save CPU after the V4 timeout.
       if (
         passes >= 2 &&
         rawBlockBytes >= 64 &&
@@ -1874,7 +2317,7 @@ function optimalDeflate(
         let bestP2DistLens = new Uint8Array(30);
         let curLitLens: Uint8Array = ws.p1LitLens;
         let curDistLens: Uint8Array = ws.p1DistLens;
-        for (let iter = 0; iter < 1; iter++) {
+        for (let iter = 0; iter < 2; iter++) {
           populateDynamicCostTables(curLitLens, curDistLens);
           runDpRange(
             data,
@@ -2012,21 +2455,12 @@ function optimalDeflate(
 }
 
 // ---------- Deflate candidates (zlib level 9; measured winners on practice) ----------
-// V5: only the two options that ever win on the practice set (12 calls:
-// {memLevel 7, Z_FILTERED} wins 1, {memLevel 6} wins 11 — the other four
-// options never win, so dropping them costs 0 bytes here and saves ~6 s
-// CPU). The full 6-option list was kept through V4; see slot log.
+// V6: only {memLevel 6} — the {memLevel 7, Z_FILTERED} option never wins a
+// byte on the practice set once optimal-parse runs (measured slot 3: trimming
+// 2 -> 1 option loses 0 bytes, saves ~0.7 s CPU). The full 2-option list was
+// kept through V5; see slot log.
 function deflateCandidates(data: Uint8Array): Uint8Array {
-  const opts = [
-    { level: 9, memLevel: 7, strategy: zlibConstants.Z_FILTERED },
-    { level: 9, memLevel: 6 },
-  ];
-  let best: Uint8Array | null = null;
-  for (const o of opts) {
-    const out = deflateSync(data, o);
-    if (best === null || out.length < best.length) best = out;
-  }
-  return best as Uint8Array;
+  return deflateSync(data, { level: 9, memLevel: 6 });
 }
 
 // ---------- PNG writer ----------
@@ -2111,10 +2545,10 @@ function encodeImage(rgba: Uint8Array, width: number, height: number): Uint8Arra
     let zlib = deflateCandidates(w.data);
     // Optimal-parse deflate on the best form only (its cost dominates the
     // runtime budget); keep whichever stream is smaller, zlib or optimal.
-    // V4: chainLimit 128 (measured: 256 gains +4,5k more but costs ~11 s,
-    // too close to the 60 s wall; 128 gains +4,0k for +3 s).
+    // V6: chainLimit 256 (measured: +4,5k pts over 128; affordable now that
+    // Carbon's DP rewrite cut ~5,5 s CPU — see slot log).
     if (wi === 0) {
-      const opt = optimalDeflate(w.data, { chainLimit: 128 });
+      const opt = optimalDeflate(w.data, { chainLimit: 256 });
       if (opt.length < zlib.length) zlib = opt;
     }
     const total = w.overhead + zlib.length;
